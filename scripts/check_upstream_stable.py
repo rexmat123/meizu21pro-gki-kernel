@@ -83,11 +83,18 @@ def probe_forgejo() -> Candidate | None:
         return None
 
     uapi = 0
-    try:
-        raw = http_get_text(f"{FORGEJO_BASE}/{FORGEJO_REPO}/raw/commit/{sha}/kernel/include/uapi/supercall.h", timeout=20)
-        uapi = parse_uapi_version(raw)
-    except Exception as exc:
-        print(f"[warn] Forgejo UAPI parse failed: {exc}", file=sys.stderr)
+    for url in (
+        f"{FORGEJO_BASE}/{FORGEJO_REPO}/raw/commit/{sha}/kernel/include/uapi/supercall.h",
+        f"{base_api}/raw-file/{sha}/kernel/include/uapi/supercall.h",
+        f"{base_api}/contents/kernel/include/uapi/supercall.h?ref={sha}",
+    ):
+        try:
+            raw = http_get_text(url, timeout=20)
+            uapi = parse_uapi_version(raw)
+            if uapi:
+                break
+        except Exception as exc:
+            print(f"[info] UAPI probe failed on {url}: {exc}", file=sys.stderr)
 
     # 自建实例没有 Release/tag，用提交短码作为版本标识
     tag = sha[:8]
