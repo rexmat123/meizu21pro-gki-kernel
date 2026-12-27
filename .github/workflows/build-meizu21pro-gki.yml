@@ -271,7 +271,6 @@ jobs:
             "$GITHUB_WORKSPACE/repo/patches/04-meizu21pro-kmi-and-kcfi.patch" \
             "$GITHUB_WORKSPACE/repo/patches/05-susfs-hotpath-perf.patch" \
             "$GITHUB_WORKSPACE/repo/patches/06-meizu-uclamp-and-mm-hooks.patch" \
-            "$GITHUB_WORKSPACE/repo/patches/07-selinux-hide-access-seqno.patch" \
             "$GITHUB_WORKSPACE/repo/patches/08-meizu-binder-spam-hooks.patch" \
             "$GITHUB_WORKSPACE/repo/patches/09-susfs-vfs-inline-fastpath.patch" \
             "$GITHUB_WORKSPACE/repo/patches/11-boot-cpufreq-boost.patch" \
