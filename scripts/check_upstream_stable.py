@@ -84,7 +84,7 @@ def probe_forgejo() -> Candidate | None:
 
     uapi = 0
     try:
-        raw = http_get_text(f"{base_api}/raw/kernel/include/uapi/supercall.h?ref={sha}", timeout=20)
+        raw = http_get_text(f"{FORGEJO_BASE}/{FORGEJO_REPO}/raw/commit/{sha}/kernel/include/uapi/supercall.h", timeout=20)
         uapi = parse_uapi_version(raw)
     except Exception as exc:
         print(f"[warn] Forgejo UAPI parse failed: {exc}", file=sys.stderr)
