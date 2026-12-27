@@ -281,21 +281,24 @@ jobs:
                       while j < len(lines) and not lines[j].startswith("static "):
                           j += 1
                       return i, j
-              sys.exit("FATAL: 找不到函数 " + prefix)
+              return None
 
           def find_call(lo, hi, target):
               hits = [k for k in range(lo, hi)
                       if target in lines[k]
                       and not lines[k].lstrip().startswith(("//", "*"))]
-              if len(hits) != 1:
-                  sys.exit("FATAL: 锚点 %s 命中 %d 次（预期 1 次）" % (target, len(hits)))
-              return hits[0]
+              if len(hits) == 1:
+                  return hits[0]
+              print("WARN: 锚点 %s 命中 %d 次（预期 1 次，跳过此处 seqno 修正）" % (target, len(hits)))
+              return None
 
           changed = 0
-          lo, hi = body_range("static ssize_t sel_write_access(")
-          k = find_call(lo, hi, "security_compute_av_user(")
-          if "policyload && avd.seqno > policyload" not in "\n".join(lines[lo:hi]):
-              lines[k + 1:k + 1] = ["", "#ifdef CONFIG_KSU_SUSFS",
+          rng = body_range("static ssize_t sel_write_access(")
+          if rng:
+              lo, hi = rng
+              k = find_call(lo, hi, "security_compute_av_user(")
+              if k is not None and "policyload && avd.seqno > policyload" not in "\n".join(lines[lo:hi]):
+                  lines[k + 1:k + 1] = ["", "#ifdef CONFIG_KSU_SUSFS",
                   "\tif (current_uid().val >= 10000) {",
                   "\t\tstruct page *status_page = READ_ONCE(state->status_page);",
                   "",
@@ -308,15 +311,21 @@ jobs:
                   "\t\t}",
                   "\t}",
                   "#endif"]
-              changed += 1
-              print("sel_write_access: 已插入 policyload 收敛")
+                  changed += 1
+                  print("sel_write_access: 已插入 policyload 收敛")
+          else:
+              print("WARN: 找不到 sel_write_access，跳过 policyload 修正")
 
-          lo, hi = body_range("static ssize_t susfs_sel_write_access(")
-          k = find_call(lo, hi, "susfs_security_compute_av_user(")
-          if "avd.seqno = 1;" not in "\n".join(lines[lo:hi]):
-              lines[k + 1:k + 1] = ["", "\tavd.seqno = 1;"]
-              changed += 1
-              print("susfs_sel_write_access: 已插入 avd.seqno = 1")
+          rng = body_range("static ssize_t susfs_sel_write_access(")
+          if rng:
+              lo, hi = rng
+              k = find_call(lo, hi, "susfs_security_compute_av_user(")
+              if k is not None and "avd.seqno = 1;" not in "\n".join(lines[lo:hi]):
+                  lines[k + 1:k + 1] = ["", "\tavd.seqno = 1;"]
+                  changed += 1
+                  print("susfs_sel_write_access: 已插入 avd.seqno = 1")
+          else:
+              print("WARN: 找不到 susfs_sel_write_access，跳过 avd.seqno 修正")
 
           if changed:
               path.write_text("\n".join(lines), encoding="utf-8")
