@@ -40,6 +40,8 @@ jobs:
       sukisu_sha: ${{ steps.probe.outputs.sukisu_sha }}
       sukisu_short_sha: ${{ steps.probe.outputs.sukisu_short_sha }}
       sukisu_uapi: ${{ steps.probe.outputs.sukisu_uapi }}
+      sukisu_uapi_known: ${{ steps.probe.outputs.sukisu_uapi_known }}
+      sukisu_uapi_path: ${{ steps.probe.outputs.sukisu_uapi_path }}
       susfs_sha: ${{ steps.probe.outputs.susfs_sha }}
     steps:
       - name: Checkout repository
@@ -135,21 +137,38 @@ jobs:
           cat release-artifacts/SHA256SUMS.txt
 
       - name: Update upstream-release-state.json on main
+        env:
+          RELEASE_TAG: ${{ needs.check-upstream.outputs.release_tag }}
+          SUKISU_TAG: ${{ needs.check-upstream.outputs.sukisu_tag }}
+          SUKISU_REPO: ${{ needs.check-upstream.outputs.sukisu_repo }}
+          SUKISU_BRANCH: ${{ needs.check-upstream.outputs.sukisu_branch }}
+          SUKISU_SHA: ${{ needs.build-droidspaces.outputs.sukisu_sha }}
+          SUKISU_UAPI: ${{ needs.build-droidspaces.outputs.sukisu_uapi }}
+          UAPI_KNOWN: ${{ needs.check-upstream.outputs.sukisu_uapi_known }}
+          SUSFS_SHA: ${{ needs.build-droidspaces.outputs.susfs_sha }}
         run: |
           set -euo pipefail
+          # 关键值任一为空/异常就中止：宁可这次不发，也不能把脏数据写进 main（否则下轮 cron 会重复构建 + tag 空转）
+          for v in RELEASE_TAG SUKISU_SHA SUKISU_UAPI SUSFS_SHA; do
+            val="${!v}"
+            [[ -n "$val" ]] || { echo "::error::$v 为空，中止 state 回写"; exit 1; }
+          done
+          [[ "$SUKISU_UAPI" =~ ^[1-9][0-9]*$ ]] || { echo "::error::SUKISU_UAPI 异常: '$SUKISU_UAPI'，中止 state 回写"; exit 1; }
+          [[ "$UAPI_KNOWN" != "false" ]] || { echo "::error::上游 UAPI 探测失败，中止 state 回写以免覆盖已知值"; exit 1; }
           python3 - <<'PYEOF'
           import json
+          import os
           from pathlib import Path
           p = Path("specs/upstream-release-state.json")
           state = {
               "schema": "meizu21pro-upstream-release-state/v1",
-              "release_version": "${{ needs.check-upstream.outputs.release_tag }}",
-              "sukisu_tag": "${{ needs.check-upstream.outputs.sukisu_tag }}",
-              "sukisu_repo": "${{ needs.check-upstream.outputs.sukisu_repo }}",
-              "sukisu_branch": "${{ needs.check-upstream.outputs.sukisu_branch }}",
-              "sukisu_sha": "${{ needs.build-droidspaces.outputs.sukisu_sha }}",
-              "sukisu_uapi": int("${{ needs.build-droidspaces.outputs.sukisu_uapi }}"),
-              "susfs_sha": "${{ needs.build-droidspaces.outputs.susfs_sha }}",
+              "release_version": os.environ["RELEASE_TAG"],
+              "sukisu_tag": os.environ["SUKISU_TAG"],
+              "sukisu_repo": os.environ["SUKISU_REPO"],
+              "sukisu_branch": os.environ["SUKISU_BRANCH"],
+              "sukisu_sha": os.environ["SUKISU_SHA"],
+              "sukisu_uapi": int(os.environ["SUKISU_UAPI"]),
+              "susfs_sha": os.environ["SUSFS_SHA"],
           }
           p.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
           PYEOF
@@ -157,9 +176,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add specs/upstream-release-state.json
           if ! git diff --cached --quiet; then
-            git commit -m "chore(release): record auto-release ${{ needs.check-upstream.outputs.release_tag }} (SukiSU-Nova ${{ needs.check-upstream.outputs.sukisu_tag }} UAPI ${{ needs.build-droidspaces.outputs.sukisu_uapi }}) [skip ci]"
+            git commit -m "chore(release): record auto-release ${RELEASE_TAG} (SukiSU-Nova ${SUKISU_TAG} UAPI ${SUKISU_UAPI}) [skip ci]"
             git pull --rebase origin main
-            git push origin main
+            git push origin main || { sleep 5; git pull --rebase origin main && git push origin main; }
           fi
 
       - name: Generate Release Notes & publish Latest GitHub Release

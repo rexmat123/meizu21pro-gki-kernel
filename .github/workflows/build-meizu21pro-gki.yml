@@ -198,7 +198,27 @@ jobs:
             git clone --depth=1 -b "$SUKISU_BRANCH" "$SUKISU_REPO" KernelSU
           fi
           SUKISU_SHA="$(git -C KernelSU rev-parse HEAD)"
-          SUKISU_UAPI="$(python3 -c 'import re,pathlib; s=pathlib.Path("KernelSU/kernel/include/uapi/supercall.h").read_text(errors="replace"); m=re.search(r"KERNEL_SU_UAPI_VERSION\s*[,)\s=]+(\d+)", s); print(m.group(1) if m else "0")')"
+          SUKISU_UAPI="$(python3 - <<'PYUAPI'
+          import re, sys, pathlib
+          pat = re.compile(r"#\s*define\s+KERNEL_SU_UAPI_VERSION\s*=?\s*(0[xX][0-9a-fA-F]+|\d+)\b")
+          root = pathlib.Path("KernelSU")
+          cands = [root / "uapi" / "supercall.h", root / "kernel" / "include" / "uapi" / "supercall.h"]
+          cands += sorted(root.rglob("supercall.h"), key=lambda p: ("uapi" not in str(p).lower(), len(p.parts)))
+          for p in cands:
+              if not p.is_file():
+                  continue
+              m = pat.search(p.read_text(errors="replace"))
+              if m:
+                  v = m.group(1)
+                  print(f"resolved UAPI header: {p}", file=sys.stderr)
+                  print(int(v, 16) if v.lower().startswith("0x") else int(v))
+                  break
+          else:
+              sys.exit("FATAL: KERNEL_SU_UAPI_VERSION not found in any supercall.h (upstream layout changed?)")
+          PYUAPI
+          )"
+          # UAPI 解析异常必须当场中止：绝不能把 0 或空串带进 state 与 release notes
+          [[ "$SUKISU_UAPI" =~ ^[1-9][0-9]*$ ]] || { echo "::error::SUKISU_UAPI 解析异常: '$SUKISU_UAPI'"; exit 1; }
           echo "SukiSU-Nova HEAD=$SUKISU_SHA (UAPI=$SUKISU_UAPI)"
 
           ln -sfn ../KernelSU/kernel drivers/kernelsu
@@ -251,6 +271,7 @@ jobs:
             "$GITHUB_WORKSPACE/repo/patches/04-meizu21pro-kmi-and-kcfi.patch" \
             "$GITHUB_WORKSPACE/repo/patches/05-susfs-hotpath-perf.patch" \
             "$GITHUB_WORKSPACE/repo/patches/06-meizu-uclamp-and-mm-hooks.patch" \
+            "$GITHUB_WORKSPACE/repo/patches/07-selinux-hide-access-seqno.patch" \
             "$GITHUB_WORKSPACE/repo/patches/08-meizu-binder-spam-hooks.patch" \
             "$GITHUB_WORKSPACE/repo/patches/09-susfs-vfs-inline-fastpath.patch" \
             "$GITHUB_WORKSPACE/repo/patches/11-boot-cpufreq-boost.patch" \
