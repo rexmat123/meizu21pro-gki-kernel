@@ -1,4 +1,6 @@
-"""Check upstream SukiSU-Nova (Forgejo) builtin branch and decide whether to trigger an automated kernel build.
+#!/usr/bin/env python3
+"""Check upstream SukiSU-Nova (Forgejo) builtin branch and decide whether to
+trigger an automated kernel build.
 
 规则：
 1. 主源为 Forgejo `git.nya.shirkneko.top:20003/shirkneko/SukiSU`，跟踪 `builtin` 分支最新提交
@@ -6,11 +8,18 @@
 2. 可选附带 GitHub 探测作为辅助信息（非必要，不作触发依据）。
 3. 只要 `builtin` 分支 SHA 与上次记录不同即触发构建。
 4. 计算下一个不冲突的仓库 release tag（例如 v1.5 -> v1.6）。
+
+v2.1 修复：
+- UAPI 头路径随上游布局迁移（kernel/include/uapi/supercall.h -> uapi/supercall.h），
+  改为“候选路径 + API raw + contents(base64) + 递归树自动发现”四级兜底。
+- 探测失败不再把 UAPI 记为 0 覆盖已知值（避免污染 state 与 release notes）。
+- SHA 比较改为前缀比较，state 里存短码不会再导致每轮 cron 重复触发构建。
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -24,15 +33,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STATE = ROOT / "specs" / "upstream-release-state.json"
 
-UAPI_RE = re.compile(r"KERNEL_SU_UAPI_VERSION\s*[,)\s=]+(\d+)")
+# 必须锚定 #define，否则会命中注释里的 /* Output: KERNEL_SU_UAPI_VERSION */；
+# 同时支持十六进制形式（KernelSU 系版本宏常见 0x000700 写法）。
+UAPI_RE = re.compile(r"#\s*define\s+KERNEL_SU_UAPI_VERSION\s*=?\s*(0[xX][0-9a-fA-F]+|\d+)\b")
 RELEASE_VER_RE = re.compile(r"^v(\d+)\.(\d+)$")
 
 # 主源：自建 Forgejo 实例
-FORGEJO_BASE = "https://git.nya.shirkneko.top:20003"
-FORGEJO_REPO = "shirkneko/SukiSU"
+FORGEJO_BASE = os.environ.get("FORGEJO_BASE", "https://git.nya.shirkneko.top:20003")
+FORGEJO_REPO = os.environ.get("FORGEJO_REPO", "shirkneko/SukiSU")
+FORGEJO_BRANCH = os.environ.get("FORGEJO_BRANCH", "builtin")
 # 辅助源（不参与触发判定，仅用于日志参考）
 GITHUB_REPO = "SukiSU-Nova/SukiSU-Nova"
 SUSFS_GITLAB_API = "https://gitlab.com/api/v4/projects/simonpunk%2Fsusfs4ksu/repository/commits/gki-android14-6.1"
+
+# 上游布局漂移的历史轨迹，按“当前布局优先”顺序尝试
+UAPI_CANDIDATE_PATHS = (
+    "uapi/supercall.h",                 # 新布局（builtin@c776d8ab 实测为此路径）
+    "kernel/include/uapi/supercall.h",  # 旧布局兜底
+)
 
 
 @dataclass
@@ -44,10 +62,12 @@ class Candidate:
     builtin_sha: str
     uapi: int
     published_at: str
+    uapi_path: str = ""
+    commit_subject: str = ""
 
 
 def http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = 15) -> object:
-    req_headers = {"User-Agent": "KernelGKI-AutoRelease/2.0", "Accept": "application/json"}
+    req_headers = {"User-Agent": "KernelGKI-AutoRelease/2.1", "Accept": "application/json"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
@@ -55,58 +75,125 @@ def http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int 
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def http_get_text(url: str, headers: dict[str, str] | None = None, timeout: int = 15) -> str:
-    req_headers = {"User-Agent": "KernelGKI-AutoRelease/2.0"}
+def http_get_text(url: str, headers: dict[str, str] | None = None, timeout: int = 15, retries: int = 2) -> str:
+    req_headers = {"User-Agent": "KernelGKI-AutoRelease/2.1"}
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    last: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=req_headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            # 404 是确定性结果（路径不对），重试无意义
+            if exc.code == 404:
+                raise
+            last = exc
+        except Exception as exc:  # 连接抖动 / TLS / 超时
+            last = exc
+        if attempt < retries:
+            print(f"[info] retry {attempt} for {url}", file=sys.stderr)
+    assert last is not None
+    raise last
 
 
 def parse_uapi_version(header_text: str) -> int:
     m = UAPI_RE.search(header_text)
-    return int(m.group(1)) if m else 0
+    if not m:
+        return 0
+    raw = m.group(1)
+    return int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+
+
+def forgejo_api(path: str) -> str:
+    return f"{FORGEJO_BASE}/api/v1/repos/{FORGEJO_REPO}{path}"
+
+
+def forgejo_fetch_text(rel_path: str, sha: str) -> str | None:
+    """取仓库内某个文件的原文，覆盖该实例上所有可用路由。"""
+    routes = (
+        ("web-raw-commit", f"{FORGEJO_BASE}/{FORGEJO_REPO}/raw/commit/{sha}/{rel_path}"),
+        ("api-raw", forgejo_api(f"/raw/{rel_path}?ref={sha}")),
+        ("web-raw-branch", f"{FORGEJO_BASE}/{FORGEJO_REPO}/raw/branch/{FORGEJO_BRANCH}/{rel_path}"),
+    )
+    for name, url in routes:
+        try:
+            return http_get_text(url, timeout=20)
+        except Exception as exc:
+            print(f"[info] raw({name}) failed: {exc}", file=sys.stderr)
+    # contents API 兜底：该实例返回 encoding=base64 的 JSON，必须解码后再匹配
+    try:
+        data = http_get_json(forgejo_api(f"/contents/{rel_path}?ref={sha}"), timeout=20)
+        if isinstance(data, dict) and data.get("content"):
+            enc = str(data.get("encoding") or "base64").lower()
+            body = data["content"]
+            return body if enc == "none" else base64.b64decode(body).decode("utf-8", errors="replace")
+    except Exception as exc:
+        print(f"[info] contents api failed: {exc}", file=sys.stderr)
+    return None
+
+
+def discover_uapi_path(sha: str) -> str | None:
+    """候选路径全部失效时，递归列树定位真正含该宏的 supercall.h。"""
+    try:
+        data = http_get_json(forgejo_api(f"/git/trees/{sha}?recursive=true"), timeout=25)
+        paths = [t["path"] for t in (data or {}).get("tree", [])  # type: ignore[union-attr]
+                 if isinstance(t, dict) and t.get("type") == "blob"
+                 and t["path"].endswith("supercall.h")]
+    except Exception as exc:
+        print(f"[info] tree discovery failed: {exc}", file=sys.stderr)
+        return None
+    # uapi/ 优先：kernel/supercall/supercall.h 是内核内部头，不含 UAPI 宏
+    paths.sort(key=lambda p: (not p.startswith("uapi/"), len(p)))
+    for p in paths:
+        text = forgejo_fetch_text(p, sha)
+        if text and UAPI_RE.search(text):
+            print(f"[info] UAPI header auto-resolved at {p}", file=sys.stderr)
+            return p
+    return None
 
 
 def probe_forgejo() -> Candidate | None:
     """查询自建 Forgejo 的 builtin 分支最新提交。"""
-    base_api = f"{FORGEJO_BASE}/api/v1/repos/{FORGEJO_REPO}"
     try:
-        br = http_get_json(f"{base_api}/branches/builtin", timeout=20)
+        br = http_get_json(forgejo_api(f"/branches/{FORGEJO_BRANCH}"), timeout=20)
         assert isinstance(br, dict)
         sha = str(br["commit"]["id"])
-        commit_msg = str(br["commit"].get("message") or "").splitlines()[0]
-        commit_date = str((br["commit"].get("timestamp") or br["commit"].get("committer", {}).get("date") or ""))
+        commit_msg = str(br["commit"].get("message") or "")
+        commit_subject = commit_msg.splitlines()[0].strip() if commit_msg else ""
+        commit_date = str(br["commit"].get("timestamp") or "")
     except Exception as exc:
-        print(f"[error] Forgejo builtin branch unavailable: {exc}", file=sys.stderr)
+        print(f"[error] Forgejo {FORGEJO_BRANCH} branch unavailable: {exc}", file=sys.stderr)
         return None
 
-    uapi = 0
-    for url in (
-        f"{FORGEJO_BASE}/{FORGEJO_REPO}/raw/commit/{sha}/kernel/include/uapi/supercall.h",
-        f"{base_api}/raw-file/{sha}/kernel/include/uapi/supercall.h",
-        f"{base_api}/contents/kernel/include/uapi/supercall.h?ref={sha}",
-    ):
-        try:
-            raw = http_get_text(url, timeout=20)
-            uapi = parse_uapi_version(raw)
+    uapi, uapi_path = 0, ""
+    for cand in UAPI_CANDIDATE_PATHS:
+        text = forgejo_fetch_text(cand, sha)
+        if not text:
+            continue
+        uapi = parse_uapi_version(text)
+        if uapi:
+            uapi_path = cand
+            break
+    if not uapi:
+        found = discover_uapi_path(sha)
+        if found:
+            uapi = parse_uapi_version(forgejo_fetch_text(found, sha) or "")
             if uapi:
-                break
-        except Exception as exc:
-            print(f"[info] UAPI probe failed on {url}: {exc}", file=sys.stderr)
+                uapi_path = found
 
     # 自建实例没有 Release/tag，用提交短码作为版本标识
-    tag = sha[:8]
-
     return Candidate(
         source="forgejo",
-        tag=tag,
+        tag=sha[:8],
         repo_url=f"{FORGEJO_BASE}/{FORGEJO_REPO}.git",
-        branch="builtin",
+        branch=FORGEJO_BRANCH,
         builtin_sha=sha,
         uapi=uapi,
         published_at=commit_date,
+        uapi_path=uapi_path,
+        commit_subject=commit_subject,
     )
 
 
@@ -146,7 +233,10 @@ def get_existing_tags(repo_slug: str | None, token: str | None) -> set[str]:
 
 def compute_next_release_tag(current_ver: str, existing_tags: set[str], override: str | None) -> str:
     if override:
-        return override.strip()
+        cand = override.strip()
+        if cand in existing_tags:
+            print(f"[warn] 显式指定的 release tag {cand} 已存在，gh release create 会失败", file=sys.stderr)
+        return cand
     best_major, best_minor = 1, 5
     for t in [current_ver, *existing_tags]:
         m = RELEASE_VER_RE.match(t.strip())
@@ -159,6 +249,14 @@ def compute_next_release_tag(current_ver: str, existing_tags: set[str], override
         best_minor += 1
         cand = f"v{best_major}.{best_minor + 1}"
     return cand
+
+
+def same_sha(a: str, b: str) -> bool:
+    """前缀比较：state 里存 8 位短码或全码都能正确判定。"""
+    a, b = (a or "").strip().lower(), (b or "").strip().lower()
+    if not a or not b:
+        return False
+    return a.startswith(b) or b.startswith(a)
 
 
 def main() -> int:
@@ -182,26 +280,29 @@ def main() -> int:
 
     cur_tag = str(state.get("sukisu_tag", ""))
     cur_sha = str(state.get("sukisu_sha", ""))
-    cur_uapi = int(state.get("sukisu_uapi", 0))
+    cur_uapi = int(state.get("sukisu_uapi", 0) or 0)
     susfs_sha = probe_susfs_sha(str(state.get("susfs_sha", "")))
 
-    sha_changed = chosen.builtin_sha != cur_sha
+    # 探测失败时沿用上次已知值，绝不把 0 当真实值写进 state / release notes
+    uapi_known = chosen.uapi != 0
+    eff_uapi = chosen.uapi if uapi_known else cur_uapi
+    if not uapi_known:
+        print("[warn] UAPI 探测失败，沿用上次记录值（不覆盖 state）", file=sys.stderr)
+
+    sha_changed = not same_sha(cur_sha, chosen.builtin_sha)
 
     if args.force_build:
         should_build = True
-        reason = f"手动强制构建 (SukiSU-Nova {chosen.tag} @ {chosen.builtin_sha[:8]}, UAPI {chosen.uapi})"
+        reason = f"手动强制构建 (SukiSU-Nova {chosen.tag} @ {chosen.builtin_sha[:8]}, UAPI {eff_uapi})"
     elif sha_changed:
         should_build = True
-        reason = (
-            f"builtin 分支有新提交 {chosen.builtin_sha[:8]}（原 {cur_sha[:8] or '无记录'}），"
-            f"UAPI {cur_uapi} -> {chosen.uapi}"
-        )
+        uapi_note = (f"UAPI {cur_uapi} -> {eff_uapi}" if uapi_known
+                     else f"UAPI {cur_uapi} -> {eff_uapi}（本次探测失败，沿用上次值）")
+        reason = (f"builtin 分支有新提交 {chosen.builtin_sha[:8]}（原 {cur_sha[:8] or '无记录'}），{uapi_note}")
     else:
         should_build = False
-        reason = (
-            f"已是最新：builtin {chosen.builtin_sha[:8]}（UAPI {chosen.uapi}），"
-            f"已发布为 {state.get('release_version')}"
-        )
+        reason = (f"已是最新：builtin {chosen.builtin_sha[:8]}（UAPI {eff_uapi}），"
+                  f"已发布为 {state.get('release_version')}")
 
     run_build = should_build and (not args.dry_run)
     existing_tags = get_existing_tags(args.repo or None, token)
@@ -222,7 +323,10 @@ def main() -> int:
         "sukisu_branch": chosen.branch,
         "sukisu_sha": chosen.builtin_sha,
         "sukisu_short_sha": chosen.builtin_sha[:8],
-        "sukisu_uapi": str(chosen.uapi),
+        "sukisu_uapi": str(eff_uapi),
+        "sukisu_uapi_known": "true" if uapi_known else "false",
+        "sukisu_uapi_path": chosen.uapi_path,
+        "sukisu_commit_subject": chosen.commit_subject,
         "susfs_sha": susfs_sha,
         "prev_release_version": str(state.get("release_version", "")),
         "prev_sukisu_tag": cur_tag,
