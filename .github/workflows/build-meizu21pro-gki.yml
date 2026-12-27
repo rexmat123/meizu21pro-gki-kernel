@@ -200,14 +200,16 @@ jobs:
           SUKISU_SHA="$(git -C KernelSU rev-parse HEAD)"
           SUKISU_UAPI="$(python3 - <<'PYUAPI'
           import re, sys, pathlib
-          pat = re.compile(r"#\s*define\s+KERNEL_SU_UAPI_VERSION\s*=?\s*(0[xX][0-9a-fA-F]+|\d+)\b")
+          define_pat = re.compile(r"#\s*define\s+KERNEL_SU_UAPI_VERSION\s*=?\s*(0[xX][0-9a-fA-F]+|\d+)\b")
+          declare_pat = re.compile(r"DECLARE\(\s*[^,]+,\s*KERNEL_SU_UAPI_VERSION\s*,\s*(0[xX][0-9a-fA-F]+|\d+)\s*\)")
           root = pathlib.Path("KernelSU")
           cands = [root / "uapi" / "supercall.h", root / "kernel" / "include" / "uapi" / "supercall.h"]
           cands += sorted(root.rglob("supercall.h"), key=lambda p: ("uapi" not in str(p).lower(), len(p.parts)))
           for p in cands:
               if not p.is_file():
                   continue
-              m = pat.search(p.read_text(errors="replace"))
+              text = p.read_text(errors="replace")
+              m = define_pat.search(text) or declare_pat.search(text)
               if m:
                   v = m.group(1)
                   print(f"resolved UAPI header: {p}", file=sys.stderr)
@@ -227,19 +229,38 @@ jobs:
           # 这里在构建时幂等改名，上游 Forgejo 仓库零改动，自动跟版不受影响。
           python3 - <<'PYREN'
           import pathlib, sys
-          p = pathlib.Path("KernelSU/kernel/Kbuild")
-          s = p.read_text(encoding="utf-8")
+          candidates = [pathlib.Path("KernelSU/kernel/Kbuild"), pathlib.Path("KernelSU/kernel/Makefile")]
+          candidates += sorted(pathlib.Path("KernelSU").glob("**/{Kbuild,Makefile}"))
+          seen = set()
+          p = None
+          s = None
+          for cand in candidates:
+              if cand in seen or not cand.is_file():
+                  continue
+              seen.add(cand)
+              text = cand.read_text(encoding="utf-8")
+              if "obj-$(CONFIG_KSU)" in text:
+                  p, s = cand, text
+                  break
+          if p is None or s is None:
+              sys.exit("FATAL: 找不到 SukiSU-Kernel 的 Kbuild/Makefile CONFIG_KSU 目标定义")
           if "obj-$(CONFIG_KSU) := ksu.o" in s:
-              print("Kbuild: 目标名已是 ksu.o，跳过")
+              print(f"{p}: 目标名已是 ksu.o，跳过")
               sys.exit(0)
-          need = ("obj-$(CONFIG_KSU) := kernelsu.o", "kernelsu-y :=")
-          if not all(x in s for x in need):
-              sys.exit("FATAL: Kbuild 结构已变（找不到 kernelsu.o 目标定义），中止以免发布仍暴露 kernelsu 的内核")
-          s = s.replace(need[0], "obj-$(CONFIG_KSU) := ksu.o").replace(need[1], "ksu-y :=")
+          replacements = (
+              ("obj-$(CONFIG_KSU) := kernelsu.o", "obj-$(CONFIG_KSU) := ksu.o"),
+              ("obj-$(CONFIG_KSU) += kernelsu.o", "obj-$(CONFIG_KSU) += ksu.o"),
+              ("kernelsu-y :=", "ksu-y :="),
+              ("kernelsu-y +=", "ksu-y +="),
+          )
+          if not any(old in s for old, _ in replacements):
+              sys.exit("FATAL: SukiSU 构建目标结构已变，找不到 kernelsu.o 目标定义")
+          for old, new in replacements:
+              s = s.replace(old, new)
           p.write_text(s, encoding="utf-8")
-          print("Kbuild: kernelsu.o -> ksu.o (/sys/module/kernelsu 不再注册)")
+          print(f"{p}: kernelsu.o -> ksu.o (/sys/module/kernelsu 不再注册)")
           PYREN
-          grep -q '^obj-$(CONFIG_KSU) := ksu\.o$' KernelSU/kernel/Kbuild \
+          grep -Rqs '^obj-\$(CONFIG_KSU).*ksu\.o$' KernelSU/kernel/{Kbuild,Makefile} \
             || { echo "::error::Kbuild 目标名改名校验未通过，中止以免发布仍暴露 kernelsu 的内核"; exit 1; }
 
           # ---- 本地化改动 B：补回 07 补丁里不依赖已删除符号的 seqno 归一 ----

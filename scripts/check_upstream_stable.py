@@ -33,9 +33,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STATE = ROOT / "specs" / "upstream-release-state.json"
 
-# 必须锚定 #define，否则会命中注释里的 /* Output: KERNEL_SU_UAPI_VERSION */；
-# 同时支持十六进制形式（KernelSU 系版本宏常见 0x000700 写法）。
-UAPI_RE = re.compile(r"#\s*define\s+KERNEL_SU_UAPI_VERSION\s*=?\s*(0[xX][0-9a-fA-F]+|\d+)\b")
+# 支持旧版 #define 和新版 DECLARE(__u32, KERNEL_SU_UAPI_VERSION, 6) 布局，
+# 同时排除注释里的 /* Output: KERNEL_SU_UAPI_VERSION */。
+UAPI_DEFINE_RE = re.compile(r"#\s*define\s+KERNEL_SU_UAPI_VERSION\s*=?\s*(0[xX][0-9a-fA-F]+|\d+)\b")
+UAPI_DECLARE_RE = re.compile(r"DECLARE\(\s*[^,]+,\s*KERNEL_SU_UAPI_VERSION\s*,\s*(0[xX][0-9a-fA-F]+|\d+)\s*\)")
+UAPI_RE = re.compile(r"(?:#\s*define\s+KERNEL_SU_UAPI_VERSION|DECLARE\(\s*[^,]+,\s*KERNEL_SU_UAPI_VERSION)")
 RELEASE_VER_RE = re.compile(r"^v(\d+)\.(\d+)$")
 
 # 主源：自建 Forgejo 实例
@@ -48,8 +50,8 @@ SUSFS_GITLAB_API = "https://gitlab.com/api/v4/projects/simonpunk%2Fsusfs4ksu/rep
 
 # 上游布局漂移的历史轨迹，按“当前布局优先”顺序尝试
 UAPI_CANDIDATE_PATHS = (
-    "uapi/supercall.h",                 # 新布局（builtin@c776d8ab 实测为此路径）
-    "kernel/include/uapi/supercall.h",  # 旧布局兜底
+    "kernel/include/uapi/supercall.h",  # 当前 GitHub builtin 布局
+    "uapi/supercall.h",                 # 新/精简布局兜底
 )
 
 
@@ -99,7 +101,7 @@ def http_get_text(url: str, headers: dict[str, str] | None = None, timeout: int 
 
 
 def parse_uapi_version(header_text: str) -> int:
-    m = UAPI_RE.search(header_text)
+    m = UAPI_DEFINE_RE.search(header_text) or UAPI_DECLARE_RE.search(header_text)
     if not m:
         return 0
     raw = m.group(1)
