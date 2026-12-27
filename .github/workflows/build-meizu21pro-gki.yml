@@ -221,6 +221,85 @@ jobs:
           [[ "$SUKISU_UAPI" =~ ^[1-9][0-9]*$ ]] || { echo "::error::SUKISU_UAPI 解析异常: '$SUKISU_UAPI'"; exit 1; }
           echo "SukiSU-Nova HEAD=$SUKISU_SHA (UAPI=$SUKISU_UAPI)"
 
+          # ---- 本地化改动 A：构建目标名改回 ksu ----
+          # 上游 builtin 把 kbuild 目标名从 ksu.o 改成 kernelsu.o。built-in 只要带 module_param，
+          # kbuild 就会为它注册 /sys/module/<目标名>/parameters，风控据此确认 Root 框架存在。
+          # 这里在构建时幂等改名，上游 Forgejo 仓库零改动，自动跟版不受影响。
+          python3 - <<'PYREN'
+          import pathlib, sys
+          p = pathlib.Path("KernelSU/kernel/Kbuild")
+          s = p.read_text(encoding="utf-8")
+          if "obj-$(CONFIG_KSU) := ksu.o" in s:
+              print("Kbuild: 目标名已是 ksu.o，跳过")
+              sys.exit(0)
+          need = ("obj-$(CONFIG_KSU) := kernelsu.o", "kernelsu-y :=")
+          if not all(x in s for x in need):
+              sys.exit("FATAL: Kbuild 结构已变（找不到 kernelsu.o 目标定义），中止以免发布仍暴露 kernelsu 的内核")
+          s = s.replace(need[0], "obj-$(CONFIG_KSU) := ksu.o").replace(need[1], "ksu-y :=")
+          p.write_text(s, encoding="utf-8")
+          print("Kbuild: kernelsu.o -> ksu.o (/sys/module/kernelsu 不再注册)")
+          PYREN
+          grep -q '^obj-$(CONFIG_KSU) := ksu\.o$' KernelSU/kernel/Kbuild \
+            || { echo "::error::Kbuild 目标名改名校验未通过，中止以免发布仍暴露 kernelsu 的内核"; exit 1; }
+
+          # ---- 本地化改动 B：补回 07 补丁里不依赖已删除符号的 seqno 归一 ----
+          # 07 整条因引用上游 builtin 已删除的 backup_sepolicy / my_write_context /
+          # my_write_access / my_setprocattr 而停用；这里只重做它的两处 seqno 修复，否则
+          # latest_granting(>=2) 与 fake_status.policyload(1) 不一致会被应用侧看出。
+          python3 - <<'PYSEQ'
+          import pathlib, sys
+          path = pathlib.Path("security/selinux/selinuxfs.c")
+          if not path.is_file():
+              sys.exit("FATAL: 找不到 security/selinux/selinuxfs.c")
+          lines = path.read_text(encoding="utf-8").split("\n")
+
+          def body_range(prefix):
+              for i, ln in enumerate(lines):
+                  if ln.startswith(prefix):
+                      j = i + 1
+                      while j < len(lines) and not lines[j].startswith("static "):
+                          j += 1
+                      return i, j
+              sys.exit("FATAL: 找不到函数 " + prefix)
+
+          def find_call(lo, hi, target):
+              hits = [k for k in range(lo, hi) if lines[k].strip() == target]
+              if len(hits) != 1:
+                  sys.exit("FATAL: 锚点 %s 命中 %d 次（预期 1 次）" % (target, len(hits)))
+              return hits[0]
+
+          changed = 0
+          lo, hi = body_range("static ssize_t sel_write_access(")
+          k = find_call(lo, hi, "security_compute_av_user(state, ssid, tsid, tclass, &avd);")
+          if "policyload && avd.seqno > policyload" not in "\n".join(lines[lo:hi]):
+              lines[k + 1:k + 1] = ["", "#ifdef CONFIG_KSU_SUSFS",
+                  "\tif (current_uid().val >= 10000) {",
+                  "\t\tstruct page *status_page = READ_ONCE(state->status_page);",
+                  "",
+                  "\t\tif (status_page) {",
+                  "\t\t\tstruct selinux_kernel_status *st = page_address(status_page);",
+                  "\t\t\tu32 policyload = READ_ONCE(st->policyload);",
+                  "",
+                  "\t\t\tif (policyload && avd.seqno > policyload)",
+                  "\t\t\t\tavd.seqno = policyload;",
+                  "\t\t}",
+                  "\t}",
+                  "#endif"]
+              changed += 1
+              print("sel_write_access: 已插入 policyload 收敛")
+
+          lo, hi = body_range("static ssize_t susfs_sel_write_access(")
+          k = find_call(lo, hi, "susfs_security_compute_av_user(state, ssid, tsid, tclass, &avd);")
+          if "avd.seqno = 1;" not in "\n".join(lines[lo:hi]):
+              lines[k + 1:k + 1] = ["", "\tavd.seqno = 1;"]
+              changed += 1
+              print("susfs_sel_write_access: 已插入 avd.seqno = 1")
+
+          if changed:
+              path.write_text("\n".join(lines), encoding="utf-8")
+          print("seqno 归一完成，改动处数 =", changed)
+          PYSEQ
+
           ln -sfn ../KernelSU/kernel drivers/kernelsu
           grep -q "kernelsu" drivers/Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
           grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || \
