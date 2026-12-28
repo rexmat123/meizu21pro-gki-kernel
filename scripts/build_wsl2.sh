@@ -113,6 +113,7 @@ if [ ! -x "$KPM_DIR/kptools-linux" ] || [ ! -s "$KPM_DIR/kpimg" ]; then
 fi
 
 export PATH="$CLANG_DIR/bin:$PATH"
+export CCACHE_COMPILERCHECK="${CCACHE_COMPILERCHECK:-content}"
 export KBUILD_BUILD_USER="build-user"
 export KBUILD_BUILD_HOST="build-host"
 export KBUILD_BUILD_VERSION="1"
@@ -130,7 +131,7 @@ if command -v ccache >/dev/null 2>&1; then
   log "ccache detected: enabled CC=\"ccache clang\""
 fi
 
-GENERATED_BOOTS=()
+GENERATED_ARTIFACTS=()
 
 build_track() {
   local with_ds="$1"   # 1 = Droidspaces track, 0 = base track
@@ -192,7 +193,6 @@ PYEOF
     "04-meizu21pro-kmi-and-kcfi.patch"
     "05-susfs-hotpath-perf.patch"
     "06-meizu-uclamp-and-mm-hooks.patch"
-    "07-selinux-hide-access-seqno.patch"
     "08-meizu-binder-spam-hooks.patch"
     "09-susfs-vfs-inline-fastpath.patch"
     "11-boot-cpufreq-boost.patch"
@@ -210,6 +210,9 @@ PYEOF
     git apply --check "$p"
     git apply "$p"
   done
+  log "Normalizing SELinux access seqno (${track_label})"
+  python3 "$REPO_DIR/scripts/normalize_selinux_seqno.py" \
+    "$KERNEL_DIR/security/selinux/selinuxfs.c"
   rm -f android/abi_gki_protected_exports_*
   touch .scmversion
 
@@ -247,6 +250,9 @@ PYEOF
   make "${MAKE_ARGS[@]}" headers_install INSTALL_HDR_PATH="$KERNEL_DIR/out/usr"
   test -f out/usr/include/linux/unistd.h
   make "${MAKE_ARGS[@]}" KCFLAGS="-D__ANDROID_COMMON_KERNEL__" -j"$JOBS" Image modules
+  if command -v ccache >/dev/null 2>&1; then
+    ccache --show-stats
+  fi
 
   log "Running 30-item kCFI gate & __kcrctab alignment check (${track_label})"
   python3 "$REPO_DIR/scripts/align_crc_and_verify_kcfi.py" \
@@ -312,6 +318,11 @@ PYEOF
   local img_out="$DIST_DIR/Image-${variant}${ver_suffix}"
   cp "$KERNEL_DIR/out/Module.symvers" "$DIST_DIR/Module.symvers-${track_label}${ver_suffix}"
   cp "$KERNEL_DIR/out/.config" "$DIST_DIR/kernel.config-${track_label}${ver_suffix}"
+  GENERATED_ARTIFACTS+=(
+    "$(basename "$img_out")"
+    "Module.symvers-${track_label}${ver_suffix}"
+    "kernel.config-${track_label}${ver_suffix}"
+  )
 
   log "Injecting SukiSU-Nova KPM ABI v2 -> $(basename "$img_out")"
   local skey
@@ -323,6 +334,17 @@ PYEOF
     -s "$skey"
   test -s "$img_out"
   "$KPM_DIR/kptools-linux" -l -i "$img_out"
+  python3 - "$img_out" <<'PYEOF'
+import sys
+from pathlib import Path
+
+image = Path(sys.argv[1]).read_bytes()
+marker = b"mark no sucompat checks"
+offset = image.find(marker)
+if offset != -1:
+    sys.exit(f"ERROR: sucompat boot spam marker still present at byte {offset}")
+print("sucompat_boot_spam_check: PASS (marker absent)")
+PYEOF
 
   if [ "$ENABLE_REPACK" -eq 1 ] && [ -f "$STOCK_BOOT" ]; then
     log "Repacking 96MB AVB0 boot image (${variant})"
@@ -332,7 +354,7 @@ PYEOF
       --kernel "$img_out" \
       --out "$boot_out" \
       --with-unsigned-avb
-    GENERATED_BOOTS+=("$(basename "$boot_out")")
+    GENERATED_ARTIFACTS+=("$(basename "$boot_out")")
   fi
 }
 
@@ -343,11 +365,24 @@ else
   build_track "$ENABLE_DROIDSPACES" "$CLEAN_OUT"
 fi
 
-if [ "${#GENERATED_BOOTS[@]}" -gt 0 ]; then
-  log "Writing SHA256SUMS.txt"
-  (cd "$DIST_DIR" && sha256sum "${GENERATED_BOOTS[@]}" > SHA256SUMS.txt)
-  cat "$DIST_DIR/SHA256SUMS.txt"
-fi
+log "Writing BUILD_INFO.txt"
+{
+  echo "repository_sha=$(git -C "$REPO_DIR" rev-parse HEAD)"
+  echo "kernel_sha=$(git -C "$KERNEL_DIR" rev-parse HEAD)"
+  echo "sukisu_sha=$(git -C "$SUKISU_DIR" rev-parse HEAD)"
+  echo "susfs_sha=$(git -C "$SUSFS_DIR" rev-parse HEAD)"
+  echo "clang_version=$("$CLANG_DIR/bin/clang" --version | sed -n '1p')"
+  echo "kptools_sha256=$(sha256sum "$KPM_DIR/kptools-linux" | awk '{print $1}')"
+  echo "kpimg_sha256=$(sha256sum "$KPM_DIR/kpimg" | awk '{print $1}')"
+} > "$DIST_DIR/BUILD_INFO.txt"
+GENERATED_ARTIFACTS+=("BUILD_INFO.txt")
+
+log "Writing SHA256SUMS.txt"
+(
+  cd "$DIST_DIR"
+  sha256sum "${GENERATED_ARTIFACTS[@]}" > SHA256SUMS.txt
+)
+cat "$DIST_DIR/SHA256SUMS.txt"
 
 END_TS="$(date +%s)"
 ELAPSED=$((END_TS - START_TS))
