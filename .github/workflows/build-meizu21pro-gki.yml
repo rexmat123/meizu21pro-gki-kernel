@@ -285,10 +285,6 @@ jobs:
           grep -Rqs '^obj-\$(CONFIG_KSU).*ksu\.o$' KernelSU/kernel/{Kbuild,Makefile} \
             || { echo "::error::Kbuild 目标名改名校验未通过，中止以免发布仍暴露 kernelsu 的内核"; exit 1; }
 
-          # Fixups are idempotent and fail closed if upstream changes either anchor.
-          python3 "$GITHUB_WORKSPACE/repo/scripts/normalize_selinux_seqno.py" \
-            security/selinux/selinuxfs.c
-
           ln -sfn ../KernelSU/kernel drivers/kernelsu
           grep -q "kernelsu" drivers/Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> drivers/Makefile
           grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || \
@@ -327,6 +323,10 @@ jobs:
           else
             patch -p1 --forward < "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
           fi
+
+          # Apply after SUSFS integration; its writer function is added by the patch above.
+          python3 "$GITHUB_WORKSPACE/repo/scripts/normalize_selinux_seqno.py" \
+            security/selinux/selinuxfs.c
 
           {
             echo "sukisu_sha=$SUKISU_SHA"
