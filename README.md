@@ -67,7 +67,7 @@
   - `04-meizu21pro-kmi-and-kcfi.patch`：声明魅族私有 vendor hook，并还原生成原厂匹配 kCFI 哈希所需的函数可见性。
   - `05-susfs-hotpath-perf.patch`：优化 SUSFS 热路径，并提供可动态切换的日志开关。
   - `06-meizu-uclamp-and-mm-hooks.patch`：还原温控 uclamp 与内存调优 hook，并补齐 MGLRU `shrink_one()` 中的原厂调用点。
-  - `07-selinux-hide-access-seqno.patch`：修复启用 `selinux_hide` 时 SELinux access seqno 检测异常。
+  - #`07-selinux-hide-access-seqno.patch`：修复启用 `selinux_hide` 时 SELinux access seqno 检测异常(补丁保留用于历史记录，当前由 workflow 内联实现)。
   - `08-meizu-binder-spam-hooks.patch`：还原 Binder vendor hook 与 `wait_spam_info` 函数指针及其原厂 CRC。
   - `09-susfs-vfs-inline-fastpath.patch`：在 VFS 路径查找、`stat` 和 `/proc` 等热路径增加文件内 O(1) 前置短路。
   - `10-droidspaces-sysvipc-kabi.patch`：使用 `ANDROID_KABI_RESERVE(6..8)` 启用 Droidspaces 所需配置，同时避免 KMI CRC 漂移。
