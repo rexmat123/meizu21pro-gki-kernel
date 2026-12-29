@@ -79,3 +79,6 @@ CONFIG_DEBUG_INFO_BTF_MODULES=y
 CONFIG_LTO_NONE=y
 # CONFIG_LTO_CLANG_THIN is not set
 # CONFIG_LTO_CLANG_FULL is not set
+
+# --- Temporary Unicode normalization regression test ---
+CONFIG_UNICODE_NORMALIZATION_SELFTEST=m
