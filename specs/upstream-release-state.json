@@ -1,10 +1,10 @@
 {
   "schema": "meizu21pro-upstream-release-state/v1",
-  "release_version": "v1.6",
-  "sukisu_tag": "c776d8ab",
+  "release_version": "v1.7",
+  "sukisu_tag": "6ab9d653",
   "sukisu_repo": "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU.git",
   "sukisu_branch": "builtin",
-  "sukisu_sha": "c776d8abddc2e67a4cfed5f2b6acff0f6869ada1",
+  "sukisu_sha": "6ab9d65343882dca2c70ffa2555cc227823cf31b",
   "sukisu_uapi": 7,
   "susfs_sha": "7489a211543e2a2b22f95d3c2f971ba642ecbe31"
 }
